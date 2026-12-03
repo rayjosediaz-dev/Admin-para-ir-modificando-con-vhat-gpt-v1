@@ -363,7 +363,7 @@ private struct ResellerPriceBody: Encodable { let credits: Int }
 }
 
 @main struct PantherAdminApp: App {
-    var body: some Scene { WindowGroup { AdminHome() } }
+    var body: some Scene { WindowGroup { AdminHome().statusBarHidden(true) } }
 }
 
 
