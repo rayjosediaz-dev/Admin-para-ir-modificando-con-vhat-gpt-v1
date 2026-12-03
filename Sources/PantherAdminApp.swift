@@ -63,7 +63,7 @@ private extension AdminKey {
         return expiry <= Date()
     }
 }
-struct BatchCreation: Encodable { let label: String; let duration_seconds: Int?; let quantity: Int }
+struct BatchCreation: Encodable { let label: String; let days: Int?; let quantity: Int }
 struct BatchResult: Decodable { let quantity: Int; let keys: [AdminKey] }
 struct SavedKeyBatch: Codable, Identifiable { let id: UUID; let name: String; let keyIDs: [String] }
 struct KeyCreation: Encodable {
@@ -286,10 +286,10 @@ private struct ResellerPriceBody: Encodable { let credits: Int }
         do { _ = try await sendJSON("/admin/keys",method:"POST",body:KeyCreation(label:label,duration_seconds:duration)); await reload() }
         catch { message = error.localizedDescription }
     }
-    func createBatch(duration: Int?, label: String, quantity: Int) async -> [AdminKey]? {
+    func createBatch(days: Int?, label: String, quantity: Int) async -> [AdminKey]? {
         busy = true; defer { busy = false }
         do {
-            let data = try await sendJSON("/admin/keys/batch", method: "POST", body: BatchCreation(label: label, duration_seconds: duration, quantity: quantity))
+            let data = try await sendJSON("/admin/keys/batch", method: "POST", body: BatchCreation(label: label, days: days, quantity: quantity))
             let result = try JSONDecoder().decode(BatchResult.self, from: data)
             await reload()
             message = "Paquete creado: \(result.quantity) keys."
@@ -506,7 +506,7 @@ struct AdminHome: View {
     @State private var permanent = false
     @State private var batchName = ""
     @State private var batchQuantity = "50"
-    @State private var batchDays = "7d"
+    @State private var batchDays = "7"
     @State private var batchPermanent = false
     @State private var batches: [SavedKeyBatch] = []
     @State private var expandedBatches: Set<UUID> = []
@@ -803,22 +803,22 @@ struct AdminHome: View {
                 TextField("Cantidad (1–1000)", text: $batchQuantity).keyboardType(.numberPad).pantherInput()
                 Toggle("Permanentes", isOn: $batchPermanent)
                 if !batchPermanent {
-                    TextField("Duración: 1d 1h 1m 1s", text: $batchDays).pantherInput()
+                    TextField("Duración en días", text: $batchDays).keyboardType(.numberPad).pantherInput()
                 }
                 Text("El tiempo comienza con la primera activación en la app.").font(.caption)
                 NeonButton(title: "GENERAR PAQUETE", symbol: "square.stack.fill") {
                     guard let quantity = Int(batchQuantity), (1...1000).contains(quantity) else { return }
                     let name = batchName.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let duration = batchPermanent ? nil : parseKeyDuration(batchDays)
+                    let duration = batchPermanent ? nil : Int(batchDays)
                     guard !name.isEmpty, name.count <= 120,
-                          batchPermanent || duration != nil else { return }
-                    Task { _ = await api.createBatch(duration: duration, label: name, quantity: quantity) }
+                          batchPermanent || (duration.map { (1...24855).contains($0) } ?? false) else { return }
+                    Task { _ = await api.createBatch(days: duration, label: name, quantity: quantity) }
                 }
                 .disabled(api.busy || api.server.isEmpty || api.token.isEmpty ||
                           batchName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
                           batchName.count > 120 ||
                           !(Int(batchQuantity).map { (1...1000).contains($0) } ?? false) ||
-                          (!batchPermanent && parseKeyDuration(batchDays) == nil))
+                          (!batchPermanent && !(Int(batchDays).map { (1...24855).contains($0) } ?? false)))
                 if allBatches.isEmpty {
                     Text("Todavía no hay paquetes. Crea uno para ver sus keys aquí.")
                         .font(.caption).foregroundStyle(PantherStyle.pale)
