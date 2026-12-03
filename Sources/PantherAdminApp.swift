@@ -63,10 +63,36 @@ private extension AdminKey {
         return expiry <= Date()
     }
 }
-struct BatchCreation: Encodable { let label: String; let days: Int?; let quantity: Int }
+struct BatchCreation: Encodable { let label: String; let duration_seconds: Int?; let quantity: Int }
 struct BatchResult: Decodable { let quantity: Int; let keys: [AdminKey] }
 struct SavedKeyBatch: Codable, Identifiable { let id: UUID; let name: String; let keyIDs: [String] }
-struct KeyCreation: Encodable { let label: String; let days: Int? }
+struct KeyCreation: Encodable {
+    let label: String
+    let duration_seconds: Int?
+    enum CodingKeys: String, CodingKey { case label, duration_seconds, days }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(label, forKey: .label)
+        try c.encodeIfPresent(duration_seconds, forKey: .duration_seconds)
+        try c.encodeNil(forKey: .days)
+    }
+}
+private func parseKeyDuration(_ text: String) -> Int? {
+    let value = text.lowercased().filter { !$0.isWhitespace }
+    guard !value.isEmpty else { return nil }
+    var total = 0
+    var digits = ""
+    let units = ["d": 86400, "h": 3600, "m": 60, "s": 1]
+    for char in value {
+        if char.isASCII && char.isNumber { digits.append(char); continue }
+        guard let multiplier = units[String(char)], let amount = Int(digits),
+              amount <= 2147483647 / multiplier,
+              total <= 2147483647 - amount * multiplier else { return nil }
+        total += amount * multiplier
+        digits = ""
+    }
+    return digits.isEmpty && total > 0 ? total : nil
+}
 struct KeyUpdate: Encodable { let action: String; let days: Int?; let hours: Int?; let minutes: Int? }
 
 private enum AdminTokenStore {
@@ -256,14 +282,14 @@ private struct ResellerPriceBody: Encodable { let credits: Int }
             message = "Conectado. \(keys.count) keys · \(patches.count) patches."
         } catch { message = error.localizedDescription }
     }
-    func create(days: Int?, label: String) async {
-        do { _ = try await sendJSON("/admin/keys",method:"POST",body:KeyCreation(label:label,days:days)); await reload() }
+    func create(duration: Int?, label: String) async {
+        do { _ = try await sendJSON("/admin/keys",method:"POST",body:KeyCreation(label:label,duration_seconds:duration)); await reload() }
         catch { message = error.localizedDescription }
     }
-    func createBatch(days: Int?, label: String, quantity: Int) async -> [AdminKey]? {
+    func createBatch(duration: Int?, label: String, quantity: Int) async -> [AdminKey]? {
         busy = true; defer { busy = false }
         do {
-            let data = try await sendJSON("/admin/keys/batch", method: "POST", body: BatchCreation(label: label, days: days, quantity: quantity))
+            let data = try await sendJSON("/admin/keys/batch", method: "POST", body: BatchCreation(label: label, duration_seconds: duration, quantity: quantity))
             let result = try JSONDecoder().decode(BatchResult.self, from: data)
             await reload()
             message = "Paquete creado: \(result.quantity) keys."
@@ -476,11 +502,11 @@ struct AdminHome: View {
     @State private var resellerDelta: [String: String] = [:]
     @State private var resellerPrices: [Int: String] = [1:"1",5:"3",30:"10"]
     @State private var label = ""
-    @State private var days = 30
+    @State private var keyDuration = "30d"
     @State private var permanent = false
     @State private var batchName = ""
     @State private var batchQuantity = "50"
-    @State private var batchDays = "7"
+    @State private var batchDays = "7d"
     @State private var batchPermanent = false
     @State private var batches: [SavedKeyBatch] = []
     @State private var expandedBatches: Set<UUID> = []
@@ -758,10 +784,11 @@ struct AdminHome: View {
                 TextField("Etiqueta (ej: Usuario 1)", text: $label).pantherInput()
                 Toggle("Key permanente", isOn: $permanent).tint(PantherStyle.blue)
                 if !permanent {
-                    Stepper("Duración: \(days) días", value: $days, in: 1...36500)
+                    TextField("Duración: 1d 1h 1m 1s", text: $keyDuration).pantherInput()
                 }
                 NeonButton(title: "GENERAR KEY", symbol: "plus.circle.fill") {
-                    Task { await api.create(days: permanent ? nil : days, label: label) }
+                    guard permanent || parseKeyDuration(keyDuration) != nil else { return }
+                    Task { await api.create(duration: permanent ? nil : parseKeyDuration(keyDuration), label: label) }
                 }
                 .disabled(api.busy || api.server.isEmpty || api.token.isEmpty)
             }
@@ -776,22 +803,22 @@ struct AdminHome: View {
                 TextField("Cantidad (1–1000)", text: $batchQuantity).keyboardType(.numberPad).pantherInput()
                 Toggle("Permanentes", isOn: $batchPermanent)
                 if !batchPermanent {
-                    TextField("Duración en días", text: $batchDays).keyboardType(.numberPad).pantherInput()
+                    TextField("Duración: 1d 1h 1m 1s", text: $batchDays).pantherInput()
                 }
                 Text("El tiempo comienza con la primera activación en la app.").font(.caption)
                 NeonButton(title: "GENERAR PAQUETE", symbol: "square.stack.fill") {
                     guard let quantity = Int(batchQuantity), (1...1000).contains(quantity) else { return }
                     let name = batchName.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let duration = batchPermanent ? nil : Int(batchDays)
+                    let duration = batchPermanent ? nil : parseKeyDuration(batchDays)
                     guard !name.isEmpty, name.count <= 120,
-                          batchPermanent || (duration.map { (1...36500).contains($0) } ?? false) else { return }
-                    Task { _ = await api.createBatch(days: duration, label: name, quantity: quantity) }
+                          batchPermanent || duration != nil else { return }
+                    Task { _ = await api.createBatch(duration: duration, label: name, quantity: quantity) }
                 }
                 .disabled(api.busy || api.server.isEmpty || api.token.isEmpty ||
                           batchName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
                           batchName.count > 120 ||
                           !(Int(batchQuantity).map { (1...1000).contains($0) } ?? false) ||
-                          (!batchPermanent && !(Int(batchDays).map { (1...36500).contains($0) } ?? false)))
+                          (!batchPermanent && parseKeyDuration(batchDays) == nil))
                 if allBatches.isEmpty {
                     Text("Todavía no hay paquetes. Crea uno para ver sus keys aquí.")
                         .font(.caption).foregroundStyle(PantherStyle.pale)
@@ -1165,7 +1192,7 @@ private struct KeyCountdown: View {
         return "\(seconds / 86400)d \(seconds % 86400 / 3600)h \(seconds % 3600 / 60)m \(seconds % 60)s"
     }
     var body: some View {
-        if pending { Text("Pendiente de activación · \(pendingSeconds.map { "\($0 / 86400)d \($0 % 86400 / 3600)h \($0 % 3600 / 60)m" } ?? "Sin iniciar")") }
+        if pending { Text("Pendiente de activación · \(pendingSeconds.map { "\($0 / 86400)d \($0 % 86400 / 3600)h \($0 % 3600 / 60)m \($0 % 60)s" } ?? "Sin iniciar")") }
         else if permanent { Text("Permanente") }
         else {
             TimelineView(.periodic(from: .now, by: 1)) { context in
