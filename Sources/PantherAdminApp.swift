@@ -832,9 +832,9 @@ struct AdminHome: View {
         NeonPanel {
             VStack(alignment: .leading, spacing: 10) {
                 Text("KEYS VENCIDAS").font(.headline)
-                Button("Seleccionar todas las vencidas") { selectedExpired = Set(api.keys.filter { $0.isExpired }.map(\.id)) }
+                Button("Seleccionar todas las vencidas") { selectedExpired = Set(normalKeys.filter { $0.isExpired }.map(\.id)) }
                 Button("Quitar selección") { selectedExpired.removeAll() }
-                ForEach(api.keys.filter { $0.isExpired }) { key in
+                ForEach(normalKeys.filter { $0.isExpired }) { key in
                     Button {
                         if selectedExpired.contains(key.id) { selectedExpired.remove(key.id) } else { selectedExpired.insert(key.id) }
                     } label: {
