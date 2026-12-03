@@ -23,6 +23,7 @@ struct AdminKey: Decodable, Identifiable, Hashable {
     let device_model: String?
     let ios_version: String?
     let owner_reseller_id: String?
+    let batch_id: String?
 }
 // Los nombres personalizados se conservan en este dispositivo, sin modificar las keys.
 private enum KeyOwnerNames {
@@ -269,6 +270,21 @@ private struct ResellerPriceBody: Encodable { let credits: Int }
             return result.keys
         } catch { message = error.localizedDescription; return nil }
     }
+    func deleteSelected(_ ids: Set<String>) async {
+        guard !ids.isEmpty else { return }
+        busy = true; defer { busy = false }
+        do {
+            let latest = try JSONDecoder().decode([AdminKey].self, from: await send("/admin/keys"))
+            var removed = 0
+            var failed = 0
+            for key in latest where ids.contains(key.id) {
+                do { _ = try await send("/admin/keys/\(key.id)", method: "DELETE"); removed += 1 }
+                catch { failed += 1 }
+            }
+            await reload()
+            message = "Eliminadas: \(removed). Errores: \(failed)."
+        } catch { message = error.localizedDescription }
+    }
     func deleteExpired(_ ids: Set<String>) async {
         busy = true; defer { busy = false }
         do {
@@ -467,6 +483,9 @@ struct AdminHome: View {
     @State private var batchDays = "7"
     @State private var batchPermanent = false
     @State private var batches: [SavedKeyBatch] = []
+    @State private var selectedKeys: Set<String> = []
+    @State private var pendingDeletionIDs: Set<String> = []
+    @State private var confirmSelectedDeletion = false
     @State private var selectedExpired: Set<String> = []
     @State private var confirmExpired = false
     private var batchStorage: String { "panther.admin.batches.v1." + api.server }
@@ -475,6 +494,68 @@ struct AdminHome: View {
     }
     private func saveBatches() {
         if let data = try? JSONEncoder().encode(batches) { UserDefaults.standard.set(data, forKey: batchStorage) }
+    }
+    // Server-backed groups survive reinstalls and work on other admin devices.
+    // Legacy local batches remain visible while their old keys still exist.
+    private var allBatches: [SavedKeyBatch] {
+        let grouped = Dictionary(grouping: api.keys.filter { $0.batch_id != nil }, by: { $0.batch_id! })
+        let remote: [SavedKeyBatch] = grouped.compactMap { batchID, keys in
+            guard let id = UUID(uuidString: batchID), let first = keys.first else { return nil }
+            return SavedKeyBatch(id: id, name: first.label, keyIDs: keys.map { $0.id })
+        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        let remoteKeyIDs = Set(remote.flatMap { $0.keyIDs })
+        let existingKeyIDs = Set(api.keys.map { $0.id })
+        let legacy = batches.filter {
+            let ids = Set($0.keyIDs)
+            return !ids.isDisjoint(with: existingKeyIDs) && ids.isDisjoint(with: remoteKeyIDs)
+        }
+        return remote + legacy
+    }
+    private var batchKeyIDs: Set<String> { Set(allBatches.flatMap { $0.keyIDs }) }
+    private var normalKeys: [AdminKey] { api.keys.filter { !batchKeyIDs.contains($0.id) } }
+
+    private func selectForDeletion(_ ids: Set<String>) {
+        guard !ids.isEmpty else { return }
+        pendingDeletionIDs = ids
+        confirmSelectedDeletion = true
+    }
+    private func selectableKeyRow(_ key: AdminKey) -> some View {
+        HStack(spacing: 10) {
+            Button {
+                if selectedKeys.contains(key.id) { selectedKeys.remove(key.id) }
+                else { selectedKeys.insert(key.id) }
+            } label: {
+                Image(systemName: selectedKeys.contains(key.id) ? "checkmark.square.fill" : "square")
+                    .font(.system(size: 22))
+                    .foregroundStyle(PantherStyle.blue)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(selectedKeys.contains(key.id) ? "Quitar selección" : "Seleccionar key")
+            NavigationLink {
+                KeyDetail(api: api, key: key)
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "key.fill").foregroundStyle(PantherStyle.blue)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(KeyOwnerNames.name(for: key).isEmpty ? "Sin nombre" : KeyOwnerNames.name(for: key))
+                            .font(.system(size: 15, weight: .bold)).foregroundStyle(.white)
+                        Text(key.code).font(.system(size: 12, design: .monospaced))
+                            .foregroundStyle(PantherStyle.pale)
+                        KeyCountdown(expiresAt: key.expires_at, permanent: key.permanent,
+                                     pending: key.pending_activation == true, pendingSeconds: key.pending_seconds)
+                            .font(.caption).foregroundStyle(PantherStyle.pale)
+                        Text(key.revoked ? "Revocada" : key.pending_activation == true ? "Sin activar" : key.isExpired ? "Vencida" : "Activa")
+                            .font(.caption).foregroundStyle(key.revoked ? .red : .green)
+                    }
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.right").foregroundStyle(PantherStyle.pale)
+                }
+                .padding(12)
+                .background(PantherStyle.panel, in: RoundedRectangle(cornerRadius: 15))
+                .overlay(RoundedRectangle(cornerRadius: 15).stroke(PantherStyle.blue.opacity(0.7)))
+            }
+            .buttonStyle(.plain)
+        }
     }
     @State private var category = "Head"
     @State private var patchName = ""
@@ -689,7 +770,7 @@ struct AdminHome: View {
     private var batchPanel: some View {
         NeonPanel {
             VStack(alignment: .leading, spacing: 12) {
-                Text("CREAR PAQUETE DE KEYS").font(.headline)
+                Text("PAQUETES DE KEYS").font(.headline)
                 TextField("Nombre del paquete", text: $batchName).pantherInput()
                 TextField("Cantidad (1–1000)", text: $batchQuantity).keyboardType(.numberPad).pantherInput()
                 Toggle("Permanentes", isOn: $batchPermanent)
@@ -701,27 +782,51 @@ struct AdminHome: View {
                     guard let quantity = Int(batchQuantity), (1...1000).contains(quantity) else { return }
                     let name = batchName.trimmingCharacters(in: .whitespacesAndNewlines)
                     let duration = batchPermanent ? nil : Int(batchDays)
-                    guard !name.isEmpty, name.count <= 120, batchPermanent || (duration.map { (1...36500).contains($0) } ?? false) else { return }
-                    Task {
-                        if let keys = await api.createBatch(days: duration, label: name, quantity: quantity) {
-                            batches.insert(SavedKeyBatch(id: UUID(), name: name, keyIDs: keys.map(\.id)), at: 0)
-                            saveBatches()
-                        }
-                    }
-                }.disabled(api.busy || api.server.isEmpty || api.token.isEmpty || batchName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || batchName.count > 120 || !(Int(batchQuantity).map { (1...1000).contains($0) } ?? false) || (!batchPermanent && !(Int(batchDays).map { (1...36500).contains($0) } ?? false)))
-                ForEach(batches) { batch in
+                    guard !name.isEmpty, name.count <= 120,
+                          batchPermanent || (duration.map { (1...36500).contains($0) } ?? false) else { return }
+                    Task { _ = await api.createBatch(days: duration, label: name, quantity: quantity) }
+                }
+                .disabled(api.busy || api.server.isEmpty || api.token.isEmpty ||
+                          batchName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                          batchName.count > 120 ||
+                          !(Int(batchQuantity).map { (1...1000).contains($0) } ?? false) ||
+                          (!batchPermanent && !(Int(batchDays).map { (1...36500).contains($0) } ?? false)))
+                if allBatches.isEmpty {
+                    Text("Todavía no hay paquetes. Crea uno para ver sus keys aquí.")
+                        .font(.caption).foregroundStyle(PantherStyle.pale)
+                }
+                ForEach(allBatches) { batch in
                     let keys = api.keys.filter { batch.keyIDs.contains($0.id) }
-                    VStack(alignment: .leading) {
-                        Text(batch.name).font(.headline)
-                        Text("\(keys.count) keys disponibles en el listado").font(.caption)
+                    let packageSelection = selectedKeys.intersection(Set(keys.map { $0.id }))
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Image(systemName: "shippingbox.fill").foregroundStyle(PantherStyle.blue)
+                            Text(batch.name).font(.headline)
+                            Spacer()
+                            Text("\(keys.count) keys").font(.caption)
+                        }
                         Button("Copiar todas las keys") {
-                            UIPasteboard.general.string = keys.map(\.code).joined(separator: "\n")
+                            UIPasteboard.general.string = keys.map { $0.code }.joined(separator: "\n")
                             api.message = "\(keys.count) keys copiadas."
                         }.disabled(keys.isEmpty)
+                        HStack {
+                            Button("Seleccionar todas") { selectedKeys.formUnion(keys.map { $0.id }) }
+                            Button("Quitar selección") { selectedKeys.subtract(keys.map { $0.id }) }
+                        }
+                        .font(.caption)
+                        ForEach(keys) { key in selectableKeyRow(key) }
+                        Button("Eliminar seleccionadas (\(packageSelection.count))", role: .destructive) {
+                            selectForDeletion(packageSelection)
+                        }
+                        .disabled(packageSelection.isEmpty || api.busy)
                     }
+                    .padding(12)
+                    .background(PantherStyle.bg.opacity(0.7), in: RoundedRectangle(cornerRadius: 12))
                 }
             }
-        }.onAppear { loadBatches() }.onChange(of: api.server) { _ in loadBatches(); selectedExpired.removeAll() }
+        }
+        .onAppear { loadBatches() }
+        .onChange(of: api.server) { _ in loadBatches(); selectedKeys.removeAll(); selectedExpired.removeAll() }
     }
     private var expiredPanel: some View {
         NeonPanel {
@@ -761,33 +866,36 @@ struct AdminHome: View {
                     Text("Selecciona una key para restablecer su dispositivo.").font(.caption)
                 }
             }
-            ForEach(api.keys) { key in
-                NavigationLink {
-                    KeyDetail(api: api, key: key)
-                } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: "key.fill").foregroundStyle(PantherStyle.blue)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(KeyOwnerNames.name(for: key).isEmpty ? "Sin nombre" : KeyOwnerNames.name(for: key))
-                                .font(.system(size: 16, weight: .bold))
-                                .foregroundStyle(.white)
-                            Text(key.code).font(.system(size: 13, weight: .medium, design: .monospaced))
-                                .foregroundStyle(PantherStyle.pale)
-                            KeyCountdown(expiresAt: key.expires_at, permanent: key.permanent, pending: key.pending_activation == true, pendingSeconds: key.pending_seconds)
-                                .font(.caption).foregroundStyle(PantherStyle.pale)
-                            Text(key.revoked ? "Revocada" : key.pending_activation == true ? "Sin activar" : key.isExpired ? "Vencida" : "Activa")
-                                .font(.caption).foregroundStyle(key.revoked ? .red : .green)
-                        }
-                        Spacer()
-                        Image(systemName: "chevron.right")
+            sectionHeader("KEYS NORMALES", subtitle: "\(normalKeys.count) fuera de paquetes")
+            NeonPanel {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Button("Seleccionar todas") { selectedKeys.formUnion(normalKeys.map { $0.id }) }
+                        Button("Quitar selección") { selectedKeys.subtract(normalKeys.map { $0.id }) }
                     }
-                    .padding(15)
-                    .background(PantherStyle.panel, in: RoundedRectangle(cornerRadius: 15))
-                    .overlay(RoundedRectangle(cornerRadius: 15).stroke(PantherStyle.blue.opacity(0.7)))
+                    .font(.caption)
+                    let normalSelected = selectedKeys.intersection(Set(normalKeys.map { $0.id }))
+                    Button("Eliminar seleccionadas (\(normalSelected.count))", role: .destructive) {
+                        selectForDeletion(normalSelected)
+                    }
+                    .disabled(normalSelected.isEmpty || api.busy)
                 }
-                .buttonStyle(.plain)
             }
-            if api.keys.isEmpty { emptyNotice("Todavía no hay keys cargadas. Conecta el servidor para verlas.") }
+            ForEach(normalKeys) { key in selectableKeyRow(key) }
+            if normalKeys.isEmpty { emptyNotice("No hay keys normales. Las keys de paquetes están dentro de cada paquete.") }
+        }
+        .alert("¿Eliminar definitivamente las keys seleccionadas?", isPresented: $confirmSelectedDeletion) {
+            Button("Cancelar", role: .cancel) { pendingDeletionIDs.removeAll() }
+            Button("Eliminar", role: .destructive) {
+                let ids = pendingDeletionIDs
+                pendingDeletionIDs.removeAll()
+                Task {
+                    await api.deleteSelected(ids)
+                    selectedKeys.subtract(ids)
+                }
+            }
+        } message: {
+            Text("Solo se eliminarán las \(pendingDeletionIDs.count) keys seleccionadas. Esta acción no se puede deshacer.")
         }
     }
 
