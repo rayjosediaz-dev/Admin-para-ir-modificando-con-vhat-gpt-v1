@@ -483,6 +483,7 @@ struct AdminHome: View {
     @State private var batchDays = "7"
     @State private var batchPermanent = false
     @State private var batches: [SavedKeyBatch] = []
+    @State private var expandedBatches: Set<UUID> = []
     @State private var selectedKeys: Set<String> = []
     @State private var pendingDeletionIDs: Set<String> = []
     @State private var confirmSelectedDeletion = false
@@ -798,27 +799,41 @@ struct AdminHome: View {
                 ForEach(allBatches) { batch in
                     let keys = api.keys.filter { batch.keyIDs.contains($0.id) }
                     let packageSelection = selectedKeys.intersection(Set(keys.map { $0.id }))
+                    let expanded = expandedBatches.contains(batch.id)
                     VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Image(systemName: "shippingbox.fill").foregroundStyle(PantherStyle.blue)
-                            Text(batch.name).font(.headline)
-                            Spacer()
-                            Text("\(keys.count) keys").font(.caption)
+                        Button {
+                            if expanded { expandedBatches.remove(batch.id) }
+                            else { expandedBatches.insert(batch.id) }
+                        } label: {
+                            HStack {
+                                Image(systemName: "shippingbox.fill").foregroundStyle(PantherStyle.blue)
+                                Text(batch.name).font(.headline).foregroundStyle(.white)
+                                Spacer()
+                                Text("\(keys.count) keys").font(.caption)
+                                Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                            }
+                            .contentShape(Rectangle())
                         }
-                        Button("Copiar todas las keys") {
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(expanded ? "Ocultar paquete \(batch.name)" : "Mostrar paquete \(batch.name)")
+                        Button {
                             UIPasteboard.general.string = keys.map { $0.code }.joined(separator: "\n")
-                            api.message = "\(keys.count) keys copiadas."
+                            api.message = "\(keys.count) keys copiadas, una por línea."
+                        } label: {
+                            Label("Copiar todas las keys", systemImage: "doc.on.doc")
                         }.disabled(keys.isEmpty)
-                        HStack {
-                            Button("Seleccionar todas") { selectedKeys.formUnion(keys.map { $0.id }) }
-                            Button("Quitar selección") { selectedKeys.subtract(keys.map { $0.id }) }
+                        if expanded {
+                            HStack {
+                                Button("Seleccionar todas") { selectedKeys.formUnion(keys.map { $0.id }) }
+                                Button("Quitar selección") { selectedKeys.subtract(keys.map { $0.id }) }
+                            }
+                            .font(.caption)
+                            ForEach(keys) { key in selectableKeyRow(key) }
+                            Button("Eliminar seleccionadas (\(packageSelection.count))", role: .destructive) {
+                                selectForDeletion(packageSelection)
+                            }
+                            .disabled(packageSelection.isEmpty || api.busy)
                         }
-                        .font(.caption)
-                        ForEach(keys) { key in selectableKeyRow(key) }
-                        Button("Eliminar seleccionadas (\(packageSelection.count))", role: .destructive) {
-                            selectForDeletion(packageSelection)
-                        }
-                        .disabled(packageSelection.isEmpty || api.busy)
                     }
                     .padding(12)
                     .background(PantherStyle.bg.opacity(0.7), in: RoundedRectangle(cornerRadius: 12))
@@ -826,7 +841,7 @@ struct AdminHome: View {
             }
         }
         .onAppear { loadBatches() }
-        .onChange(of: api.server) { _ in loadBatches(); selectedKeys.removeAll(); selectedExpired.removeAll() }
+        .onChange(of: api.server) { _ in loadBatches(); expandedBatches.removeAll(); selectedKeys.removeAll(); selectedExpired.removeAll() }
     }
     private var expiredPanel: some View {
         NeonPanel {
