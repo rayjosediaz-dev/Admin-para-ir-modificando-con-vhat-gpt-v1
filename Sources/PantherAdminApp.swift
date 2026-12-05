@@ -1,4 +1,5 @@
 import SwiftUI
+import PhotosUI
 import UIKit
 import UniformTypeIdentifiers
 
@@ -220,6 +221,23 @@ private struct ResellerPriceBody: Encodable { let credits: Int }
             throw NSError(domain:"Error del servidor: HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0)",code:2)
         }
         return data
+    }
+    func galleryUpload(edition: String, title: String, image: Data) async throws {
+        var c = URLComponents(url: try url("/admin/resources"), resolvingAgainstBaseURL: false)!
+        c.queryItems = [URLQueryItem(name: "edition", value: edition), URLQueryItem(name: "title", value: title)]
+        let boundary = UUID().uuidString
+        var body = Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"image.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n".utf8)
+        body.append(image)
+        body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+        var req = URLRequest(url: c.url!)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 90
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        let (_, response) = try await URLSession.shared.upload(for: req, from: body)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw NSError(domain: "Error HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0)", code: 1)
+        }
     }
     func sendJSON<T: Encodable>(_ path: String, method: String, body: T) async throws -> Data {
         try await send(path, method:method, body:JSONEncoder().encode(body))
@@ -769,6 +787,16 @@ struct AdminHome: View {
             statusPanel
             MenuTile(title: "REVENDEDORES", subtitle: "Crear cuentas, saldo y autorizar patches", icon: "person.2.fill") { tab = .resellers }
             MenuTile(title: "ADMINISTRAR KEYS", subtitle: "Crear, editar, renovar y revocar keys", icon: "key.horizontal.fill") { tab = .keys }
+            NavigationLink {
+                AdminGalleryView(api: api)
+                    .toolbar(.visible, for: .navigationBar)
+            } label: {
+                Label("RECURSOS · FF / MAX", systemImage: "photo.on.rectangle")
+                    .font(.headline).foregroundStyle(PantherStyle.blue)
+                    .frame(maxWidth: .infinity).padding(16)
+                    .background(PantherStyle.panel, in: RoundedRectangle(cornerRadius: 16))
+            }
+            .buttonStyle(.plain)
             MenuTile(title: "ADMINISTRAR PATCHES", subtitle: "Subir, reemplazar y asignar archivos .3105", icon: "square.stack.3d.up.fill") { tab = .patches }
             MenuTile(title: "VERSIONES DE PATCH", subtitle: "Reemplazar archivos y consultar versiones", icon: "clock.arrow.circlepath") { tab = .patches; showVersions = true }
             MenuTile(title: "DISPOSITIVOS VINCULADOS", subtitle: "Ver y restablecer dispositivos por key", icon: "iphone") { tab = .keys; showDevices = true }
@@ -1404,5 +1432,99 @@ private struct ResellerKeysView: View {
                 }
             }
         } message: { Text("Solo se eliminarán keys de esta cuenta. No se puede deshacer.") }
+    }
+}
+
+
+private struct AdminGalleryItem: Decodable, Identifiable {
+    let id: String
+    let edition: String
+    let title: String
+    let mime: String
+}
+
+private struct AdminGalleryView: View {
+    @ObservedObject var api: AdminAPI
+    @Environment(\.dismiss) private var dismiss
+    @State private var edition = "ff"
+    @State private var title = ""
+    @State private var photo: PhotosPickerItem?
+    @State private var items: [AdminGalleryItem] = []
+    @State private var busy = false
+    @State private var message = ""
+    @State private var pendingDelete: AdminGalleryItem?
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Button { dismiss() } label: { Label("Volver", systemImage: "chevron.left") }
+                Text("RECURSOS").font(.largeTitle.bold())
+                Picker("Versión", selection: $edition) {
+                    Text("Free Fire").tag("ff")
+                    Text("Free Fire MAX").tag("ff_max")
+                }.pickerStyle(.segmented).disabled(busy)
+                TextField("Nombre de la imagen", text: $title).textFieldStyle(.roundedBorder)
+                PhotosPicker(selection: $photo, matching: .images) {
+                    Label(photo == nil ? "Seleccionar imagen" : "Imagen seleccionada", systemImage: "photo")
+                }.disabled(busy)
+                Button("Publicar imagen") { Task { await publish() } }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(busy || photo == nil || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Button("Actualizar catálogo") { Task { await reload() } }.disabled(busy)
+                if busy { ProgressView() }
+                Text(message).font(.caption)
+                ForEach(items.filter { $0.edition == edition }) { item in
+                    HStack {
+                        Image(systemName: "photo")
+                        Text(item.title)
+                        Spacer()
+                        Button(role: .destructive) { pendingDelete = item } label: { Image(systemName: "trash") }
+                            .disabled(busy)
+                    }.padding(12).background(PantherStyle.panel, in: RoundedRectangle(cornerRadius: 12))
+                }
+            }.padding()
+        }
+        .background(PantherStyle.bg)
+        .task(id: edition) { await reload() }
+        .alert("Eliminar imagen", isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } })) {
+            Button("Cancelar", role: .cancel) { pendingDelete = nil }
+            Button("Eliminar", role: .destructive) {
+                if let item = pendingDelete { Task { await remove(item) } }
+                pendingDelete = nil
+            }
+        } message: { Text("Se retirará del catálogo seleccionado.") }
+    }
+    @MainActor private func reload() async {
+        let selected = edition
+        do {
+            let data = try await api.send("/admin/resources?edition=\(selected)")
+            let result = try JSONDecoder().decode([AdminGalleryItem].self, from: data)
+            if edition == selected { items = result; message = "\(result.count) imágenes" }
+        } catch { if edition == selected { items = []; message = error.localizedDescription } }
+    }
+    @MainActor private func publish() async {
+        guard !busy, let photo else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            guard let raw = try await photo.loadTransferable(type: Data.self),
+                  let image = UIImage(data: raw),
+                  let data = image.jpegData(compressionQuality: 0.85),
+                  data.count <= 5 * 1024 * 1024 else {
+                message = "Selecciona una imagen válida de hasta 5 MB."; return
+            }
+            try await api.galleryUpload(edition: edition, title: title.trimmingCharacters(in: .whitespacesAndNewlines), image: data)
+            self.photo = nil
+            title = ""
+            await reload()
+        } catch { message = error.localizedDescription }
+    }
+    @MainActor private func remove(_ item: AdminGalleryItem) async {
+        busy = true
+        defer { busy = false }
+        do {
+            _ = try await api.send("/admin/resources/\(item.id)", method: "DELETE")
+            await reload()
+        } catch { message = error.localizedDescription }
     }
 }
