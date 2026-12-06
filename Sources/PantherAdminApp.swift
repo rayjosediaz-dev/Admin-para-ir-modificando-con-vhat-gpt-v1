@@ -602,7 +602,17 @@ struct AdminHome: View {
             .buttonStyle(.plain)
         }
     }
-    @State private var category = "Head"
+    @State private var category = "PACK"
+    @State private var patchTab = "PACK"
+    private let patchTabs = ["PACK", "PJ", "ARM"]
+    private var selectedPatches: [AdminPatch] {
+        api.patches.filter { patch in
+            // Legacy avatar categories belong to PACK.
+            let legacy = ["HEAD", "CUELLO", "PECHO", "SINTURA"]
+            let normalized = patch.category.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            return patchTab == "PACK" ? (normalized == "PACK" || legacy.contains(normalized)) : normalized == patchTab
+        }
+    }
     @State private var patchName = ""
     @State private var pendingPatchFile: URL?
     @State private var importing = false
@@ -971,15 +981,34 @@ struct AdminHome: View {
 
     private var patchesContent: some View {
         VStack(spacing: 14) {
-            sectionHeader("ADMINISTRAR PATCHES", subtitle: "Subir y enviar .3105 por key o para todos")
+            sectionHeader("ADMINISTRAR PATCHES", subtitle: "Selecciona PACK, PJ o ARM para publicar archivos .3105")
+            HStack(spacing: 8) {
+                ForEach(patchTabs, id: \.self) { section in
+                    Button {
+                        patchTab = section
+                        category = section
+                    } label: {
+                        Text(section)
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 13)
+                            .background(patchTab == section ? PantherStyle.blue.opacity(0.43) : PantherStyle.panel, in: RoundedRectangle(cornerRadius: 12))
+                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(PantherStyle.blue, lineWidth: patchTab == section ? 2 : 1))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
             NeonPanel {
                 VStack(alignment: .leading, spacing: 12) {
                     Text("SUBIR NUEVO PATCH").font(.headline)
                     TextField("Nombre personalizado del patch", text: $patchName).pantherInput()
-                    Picker("Categoría", selection: $category) {
-                        ForEach(["Head", "Cuello", "Pecho", "Sintura"], id: \.self) { Text($0) }
-                    }
-                    .tint(PantherStyle.blue)
+                    Text("Destino en Panther iOS: \(category)")
+                        .font(.subheadline.bold())
+                        .foregroundStyle(PantherStyle.blue)
+                    Text("Los nuevos patches se publicarán en esta sección.")
+                        .font(.caption)
+                        .foregroundStyle(PantherStyle.pale)
                     NeonButton(title: "SELECCIONAR ARCHIVO .3105", symbol: "folder.fill") {
                         replacePatch = nil; importing = true
                     }
@@ -999,7 +1028,7 @@ struct AdminHome: View {
                 }
             }
             if showVersions { emptyNotice("Cada patch muestra su versión actual. Usa Reemplazar para publicar una versión nueva.") }
-            ForEach(api.patches) { patch in
+            ForEach(selectedPatches) { patch in
                 NeonPanel {
                     VStack(alignment: .leading, spacing: 12) {
                         Text(patch.name).font(.headline)
@@ -1022,7 +1051,7 @@ struct AdminHome: View {
                     }
                 }
             }
-            if api.patches.isEmpty { emptyNotice("Catálogo vacío. Sube tu primer patch desde la app.") }
+            if selectedPatches.isEmpty { emptyNotice("No hay patches en \(patchTab). Sube tu primer archivo .3105 aquí.") }
             Text("Para enviar a una sola key, entra en Keys y selecciona esa key.")
                 .font(.caption).foregroundStyle(PantherStyle.pale)
         }
