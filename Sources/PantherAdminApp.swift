@@ -473,6 +473,97 @@ private struct MenuTile: View {
     }
 }
 
+private struct AppBuildPolicy: Codable {
+    var enabled: Bool
+    var minimum_build: Int
+    var latest_build: Int
+    var download_url: String
+}
+
+private struct AppVersionControl: View {
+    @ObservedObject var api: AdminAPI
+    @State private var policy: AppBuildPolicy?
+    @State private var minimum = ""
+    @State private var latest = ""
+    @State private var link = ""
+    @State private var enabled = false
+    @State private var busy = false
+    @State private var confirm = false
+    @State private var status = ""
+
+    private var draft: AppBuildPolicy? {
+        guard let min = Int(minimum), let max = Int(latest),
+              min >= 1, max >= min, max <= 2147483647 else { return nil }
+        let clean = link.trimmingCharacters(in: .whitespacesAndNewlines)
+        if enabled || !clean.isEmpty {
+            guard let url = URLComponents(string: clean), url.scheme == "https",
+                  let host = url.host, !host.isEmpty, url.user == nil, url.password == nil,
+                  clean.count <= 1000 else { return nil }
+        }
+        return AppBuildPolicy(enabled: enabled, minimum_build: min, latest_build: max, download_url: clean)
+    }
+
+    var body: some View {
+        ScrollView {
+            NeonPanel {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("CONTROL DE VERSIONES").font(.headline)
+                    if let policy {
+                        Label(policy.enabled ? "Bloqueo activo" : "Bloqueo desactivado",
+                              systemImage: policy.enabled ? "lock.fill" : "lock.open")
+                            .foregroundStyle(policy.enabled ? Color.red : Color.green)
+                        Text("Compilación mínima permitida").font(.caption)
+                        TextField("Número de build", text: $minimum).keyboardType(.numberPad).pantherInput()
+                        Text("Última compilación publicada").font(.caption)
+                        TextField("Número de build", text: $latest).keyboardType(.numberPad).pantherInput()
+                        TextField("Enlace HTTPS de descarga", text: $link)
+                            .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled().pantherInput()
+                        Toggle("Bloquear versiones antiguas", isOn: $enabled)
+                        Text("Activa el bloqueo solo después de publicar y probar la nueva IPA. Las keys no se eliminan.").font(.caption)
+                        NeonButton(title: "GUARDAR CAMBIOS", symbol: "checkmark.shield") {
+                            if enabled { confirm = true }
+                            else { Task { await save() } }
+                        }.disabled(busy || draft == nil)
+                    }
+                    Button("Consultar servidor") { Task { await load() } }.disabled(busy)
+                    if busy { ProgressView() }
+                    Text(status).font(.caption)
+                }
+            }.padding()
+        }
+        .background(PantherStyle.bg.ignoresSafeArea())
+        .navigationTitle("Versiones de app")
+        .task { await load() }
+        .confirmationDialog("¿Bloquear compilaciones antiguas y clientes sin número de build?", isPresented: $confirm, titleVisibility: .visible) {
+            Button("Activar bloqueo", role: .destructive) { Task { await save() } }
+            Button("Cancelar", role: .cancel) {}
+        }
+    }
+
+    private func apply(_ value: AppBuildPolicy) {
+        policy = value
+        minimum = String(value.minimum_build)
+        latest = String(value.latest_build)
+        link = value.download_url
+        enabled = value.enabled
+    }
+    private func load() async {
+        busy = true; defer { busy = false }
+        do {
+            apply(try JSONDecoder().decode(AppBuildPolicy.self, from: await api.send("/admin/app/version")))
+            status = "Configuración del servidor cargada."
+        } catch { status = error.localizedDescription }
+    }
+    private func save() async {
+        guard let draft else { return }
+        busy = true; defer { busy = false }
+        do {
+            apply(try JSONDecoder().decode(AppBuildPolicy.self, from: await api.sendJSON("/admin/app/version", method: "PUT", body: draft)))
+            status = "Configuración guardada en el servidor."
+        } catch { status = error.localizedDescription }
+    }
+}
+
 private enum AdminTab: String, CaseIterable {
     case home = "Inicio", keys = "Keys", patches = "Patches", resellers = "Revendedores", activity = "Actividad", settings = "Ajustes"
     var symbol: String {
@@ -808,6 +899,14 @@ struct AdminHome: View {
             }
             .buttonStyle(.plain)
             MenuTile(title: "ADMINISTRAR PATCHES", subtitle: "Subir, reemplazar y asignar archivos .3105", icon: "square.stack.3d.up.fill") { tab = .patches }
+            NavigationLink {
+                AppVersionControl(api: api).toolbar(.visible, for: .navigationBar)
+            } label: {
+                Label("CONTROL DE VERSIONES DE APP", systemImage: "lock.shield")
+                    .font(.headline).foregroundStyle(PantherStyle.blue)
+                    .frame(maxWidth: .infinity).padding(16)
+                    .background(PantherStyle.panel, in: RoundedRectangle(cornerRadius: 16))
+            }.buttonStyle(.plain)
             MenuTile(title: "VERSIONES DE PATCH", subtitle: "Reemplazar archivos y consultar versiones", icon: "clock.arrow.circlepath") { tab = .patches; showVersions = true }
             MenuTile(title: "DISPOSITIVOS VINCULADOS", subtitle: "Ver y restablecer dispositivos por key", icon: "iphone") { tab = .keys; showDevices = true }
             MenuTile(title: "HISTORIAL DE ACTIVIDAD", subtitle: "Estado y registros del sistema", icon: "chart.bar.fill") { tab = .activity }
