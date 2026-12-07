@@ -544,7 +544,7 @@ private struct AppVersionControl: View {
         policy = value
         minimum = String(value.minimum_build)
         latest = String(value.latest_build)
-        link = value.download_url
+        link = value.download_url.isEmpty ? "https://t.me/+6L89Qcso3w9kN2Yx" : value.download_url
         enabled = value.enabled
     }
     private func load() async {
