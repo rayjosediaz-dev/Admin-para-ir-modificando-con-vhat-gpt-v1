@@ -222,6 +222,40 @@ private struct ResellerPriceBody: Encodable { let credits: Int }
         }
         return data
     }
+    func uploadReleaseIPA(_ source: URL) async throws -> Data {
+        let scoped = source.startAccessingSecurityScopedResource()
+        defer { if scoped { source.stopAccessingSecurityScopedResource() } }
+        guard source.pathExtension.lowercased() == "ipa" else {
+            throw NSError(domain: "Selecciona un archivo IPA", code: 1)
+        }
+        let boundary = UUID().uuidString
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let input = try FileHandle(forReadingFrom: source)
+        defer { try? input.close() }
+        try Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"release.ipa\"\r\nContent-Type: application/octet-stream\r\n\r\n".utf8).write(to: temp)
+        let output = try FileHandle(forWritingTo: temp)
+        defer { try? output.close() }
+        try output.seekToEnd()
+        var size = 0
+        while let chunk = try input.read(upToCount: 1024 * 1024), !chunk.isEmpty {
+            size += chunk.count
+            guard size <= 512 * 1024 * 1024 else { throw NSError(domain: "IPA demasiado grande", code: 1) }
+            try output.write(contentsOf: chunk)
+        }
+        try output.write(contentsOf: Data("\r\n--\(boundary)--\r\n".utf8))
+        try output.synchronize()
+        var req = URLRequest(url: try url("/admin/app/ipa"))
+        req.httpMethod = "POST"
+        req.timeoutInterval = 600
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        let (data, response) = try await URLSession.shared.upload(for: req, fromFile: temp)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw NSError(domain: "Error HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0)", code: 1)
+        }
+        return data
+    }
     func galleryUpload(edition: String, title: String, image: Data) async throws {
         var c = URLComponents(url: try url("/admin/resources"), resolvingAgainstBaseURL: false)!
         c.queryItems = [URLQueryItem(name: "edition", value: edition), URLQueryItem(name: "title", value: title)]
@@ -480,6 +514,8 @@ private struct AppBuildPolicy: Codable {
     var download_url: String
 }
 
+private struct ReleaseIPA: Decodable { let filename: String; let size_bytes: Int64 }
+private struct ReleaseIPAResponse: Decodable { let ipa: ReleaseIPA? }
 private struct AppVersionControl: View {
     @ObservedObject var api: AdminAPI
     @State private var policy: AppBuildPolicy?
@@ -490,6 +526,10 @@ private struct AppVersionControl: View {
     @State private var busy = false
     @State private var confirm = false
     @State private var status = ""
+    @State private var ipa: ReleaseIPA?
+    @State private var picker = false
+    @State private var selectedIPA: URL?
+    @State private var confirmUpload = false
 
     private var draft: AppBuildPolicy? {
         guard let min = Int(minimum), let max = Int(latest),
@@ -525,6 +565,17 @@ private struct AppVersionControl: View {
                             else { Task { await save() } }
                         }.disabled(busy || draft == nil)
                     }
+                    Divider()
+                    Text("IPA DE ACTUALIZACIÓN").font(.headline)
+                    if let ipa {
+                        Text(ipa.filename)
+                        Text(ByteCountFormatter.string(fromByteCount: ipa.size_bytes, countStyle: .file)).font(.caption)
+                    } else {
+                        Text("No hay IPA publicada o no se pudo consultar.").font(.caption)
+                    }
+                    NeonButton(title: ipa == nil ? "SUBIR IPA" : "REEMPLAZAR IPA", symbol: "square.and.arrow.up") {
+                        picker = true
+                    }.disabled(busy)
                     Button("Consultar servidor") { Task { await load() } }.disabled(busy)
                     if busy { ProgressView() }
                     Text(status).font(.caption)
@@ -534,6 +585,23 @@ private struct AppVersionControl: View {
         .background(PantherStyle.bg.ignoresSafeArea())
         .navigationTitle("Versiones de app")
         .task { await load() }
+        .sheet(isPresented: $picker, onDismiss: {
+            if selectedIPA != nil { confirmUpload = true }
+        }) {
+            PantherDocumentPicker { result in
+                if case .success(let url) = result { selectedIPA = url }
+                picker = false
+            }
+        }
+        .alert("¿Publicar esta IPA?", isPresented: $confirmUpload) {
+            Button("Publicar") {
+                if let file = selectedIPA { Task { await upload(file) } }
+                selectedIPA = nil
+            }
+            Button("Cancelar", role: .cancel) { selectedIPA = nil }
+        } message: {
+            Text("Reemplazará el archivo disponible para descarga. El bloqueo de versiones se configura por separado.")
+        }
         .confirmationDialog("¿Bloquear compilaciones antiguas y clientes sin número de build?", isPresented: $confirm, titleVisibility: .visible) {
             Button("Activar bloqueo", role: .destructive) { Task { await save() } }
             Button("Cancelar", role: .cancel) {}
@@ -551,7 +619,16 @@ private struct AppVersionControl: View {
         busy = true; defer { busy = false }
         do {
             apply(try JSONDecoder().decode(AppBuildPolicy.self, from: await api.send("/admin/app/version")))
+            ipa = try JSONDecoder().decode(ReleaseIPAResponse.self, from: await api.send("/admin/app/ipa")).ipa
             status = "Configuración del servidor cargada."
+        } catch { status = error.localizedDescription }
+    }
+    private func upload(_ file: URL) async {
+        busy = true; defer { busy = false }
+        do {
+            ipa = try JSONDecoder().decode(ReleaseIPAResponse.self, from: await api.uploadReleaseIPA(file)).ipa
+            link = api.server.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/v1/app/ipa"
+            status = "IPA publicada. Guarda la configuración para usar el nuevo enlace."
         } catch { status = error.localizedDescription }
     }
     private func save() async {
