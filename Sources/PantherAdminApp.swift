@@ -11,6 +11,7 @@ import Security
 struct AdminKey: Decodable, Identifiable, Hashable {
     let id: String
     let code: String
+    let app_id: String?
     let label: String
     let expires_at: String?
     let permanent: Bool
@@ -45,6 +46,7 @@ private enum KeyOwnerNames {
 struct AdminPatch: Decodable, Identifiable, Hashable {
     let id: String
     let name: String
+    let app_id: String?
     let category: String
     let version: Int
     let expires_at: String?
@@ -64,16 +66,18 @@ private extension AdminKey {
         return expiry <= Date()
     }
 }
-struct BatchCreation: Encodable { let label: String; let days: Int?; let quantity: Int }
+struct BatchCreation: Encodable { let label: String; let days: Int?; let quantity: Int; let app_id: String }
 struct BatchResult: Decodable { let quantity: Int; let keys: [AdminKey] }
 struct SavedKeyBatch: Codable, Identifiable { let id: UUID; let name: String; let keyIDs: [String] }
 struct KeyCreation: Encodable {
     let label: String
     let duration_seconds: Int?
-    enum CodingKeys: String, CodingKey { case label, duration_seconds, days }
+    let app_id: String
+    enum CodingKeys: String, CodingKey { case label, duration_seconds, days, app_id }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(label, forKey: .label)
+        try c.encode(app_id, forKey: .app_id)
         try c.encodeIfPresent(duration_seconds, forKey: .duration_seconds)
         try c.encodeNil(forKey: .days)
     }
@@ -198,6 +202,7 @@ private struct ResellerPriceBody: Encodable { let credits: Int }
     @Published var token: String = AdminTokenStore.load() {
         didSet { AdminTokenStore.save(token) }
     }
+    @Published var selectedApp = "panther_ios"
     @Published var keys: [AdminKey] = []
     @Published var patches: [AdminPatch] = []
     @Published var resellers: [ResellerAccount] = []
@@ -327,21 +332,21 @@ private struct ResellerPriceBody: Encodable { let credits: Int }
     func reload() async {
         busy = true; defer { busy = false }
         do {
-            async let k = send("/admin/keys")
-            async let p = send("/admin/patches")
+            async let k = send("/admin/keys?app_id=\(selectedApp)")
+            async let p = send("/admin/patches?app_id=\(selectedApp)")
             keys = try JSONDecoder().decode([AdminKey].self, from: await k)
             patches = try JSONDecoder().decode([AdminPatch].self, from: await p)
             message = "Conectado. \(keys.count) keys · \(patches.count) patches."
         } catch { message = error.localizedDescription }
     }
     func create(duration: Int?, label: String) async {
-        do { _ = try await sendJSON("/admin/keys",method:"POST",body:KeyCreation(label:label,duration_seconds:duration)); await reload() }
+        do { _ = try await sendJSON("/admin/keys",method:"POST",body:KeyCreation(label:label,duration_seconds:duration,app_id:selectedApp)); await reload() }
         catch { message = error.localizedDescription }
     }
     func createBatch(days: Int?, label: String, quantity: Int) async -> [AdminKey]? {
         busy = true; defer { busy = false }
         do {
-            let data = try await sendJSON("/admin/keys/batch", method: "POST", body: BatchCreation(label: label, days: days, quantity: quantity))
+            let data = try await sendJSON("/admin/keys/batch", method: "POST", body: BatchCreation(label: label, days: days, quantity: quantity, app_id: selectedApp))
             let result = try JSONDecoder().decode(BatchResult.self, from: data)
             await reload()
             message = "Paquete creado: \(result.quantity) keys."
@@ -352,7 +357,7 @@ private struct ResellerPriceBody: Encodable { let credits: Int }
         guard !ids.isEmpty else { return }
         busy = true; defer { busy = false }
         do {
-            let latest = try JSONDecoder().decode([AdminKey].self, from: await send("/admin/keys"))
+            let latest = try JSONDecoder().decode([AdminKey].self, from: await send("/admin/keys?app_id=\(selectedApp)"))
             var removed = 0
             var failed = 0
             for key in latest where ids.contains(key.id) {
@@ -366,7 +371,7 @@ private struct ResellerPriceBody: Encodable { let credits: Int }
     func deleteExpired(_ ids: Set<String>) async {
         busy = true; defer { busy = false }
         do {
-            let latest = try JSONDecoder().decode([AdminKey].self, from: await send("/admin/keys"))
+            let latest = try JSONDecoder().decode([AdminKey].self, from: await send("/admin/keys?app_id=\(selectedApp)"))
             var removed = 0; var failed = 0
             for key in latest where ids.contains(key.id) && key.isExpired {
                 do { _ = try await send("/admin/keys/\(key.id)", method: "DELETE"); removed += 1 }
@@ -417,7 +422,7 @@ private struct ResellerPriceBody: Encodable { let credits: Int }
             let path = replace.map { "/admin/patches/\($0.id)" } ?? "/admin/patches"
             var components = URLComponents(url: try url(path), resolvingAgainstBaseURL: false)!
             if replace == nil {
-                components.queryItems = [URLQueryItem(name: "name", value: name.trimmingCharacters(in: .whitespacesAndNewlines)), URLQueryItem(name: "category", value: category)]
+                components.queryItems = [URLQueryItem(name: "name", value: name.trimmingCharacters(in: .whitespacesAndNewlines)), URLQueryItem(name: "category", value: category), URLQueryItem(name: "app_id", value: selectedApp)]
             }
             let boundary = UUID().uuidString
             var body = Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"patch.3105\"\r\nContent-Type: application/octet-stream\r\n\r\n".utf8)
@@ -701,7 +706,7 @@ struct AdminHome: View {
     @State private var confirmSelectedDeletion = false
     @State private var selectedExpired: Set<String> = []
     @State private var confirmExpired = false
-    private var batchStorage: String { "panther.admin.batches.v1." + api.server }
+    private var batchStorage: String { "panther.admin.batches.v1." + api.server + "." + api.selectedApp }
     private func loadBatches() {
         batches = (try? JSONDecoder().decode([SavedKeyBatch].self, from: UserDefaults.standard.data(forKey: batchStorage) ?? Data())) ?? []
     }
@@ -798,6 +803,23 @@ struct AdminHome: View {
             VStack(spacing: 0) {
                 ScrollView {
                     VStack(spacing: 15) {
+                        HStack(spacing: 10) {
+                            Text("Aplicación").font(.subheadline.bold()).foregroundStyle(.white)
+                            Picker("Aplicación", selection: $api.selectedApp) {
+                                Text("Panther iOS").tag("panther_ios")
+                                Text("FAMILY JPT").tag("family_jpt")
+                            }
+                            .pickerStyle(.menu)
+                            .tint(.cyan)
+                        }
+                        .padding(12)
+                        .background(PantherStyle.panel, in: RoundedRectangle(cornerRadius: 12))
+                        .onChange(of: api.selectedApp) { _ in
+                            selectedKeys.removeAll()
+                            selectedExpired.removeAll()
+                            loadBatches()
+                            Task { await api.reload() }
+                        }
                         if tab == .home { homeContent }
                         if tab == .keys { keysContent }
                         if tab == .patches { patchesContent }
