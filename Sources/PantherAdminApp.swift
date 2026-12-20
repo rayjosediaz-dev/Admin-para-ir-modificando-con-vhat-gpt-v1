@@ -772,7 +772,7 @@ struct AdminHome: View {
     }
     @State private var category = "PACK"
     @State private var patchTab = "PACK"
-    private let patchTabs = ["PACK", "PJ", "ARM"]
+    private let patchTabs = ["PACK", "PJ", "ARM", "NORMAL"]
     private var selectedPatches: [AdminPatch] {
         api.patches.filter { patch in
             // Legacy avatar categories belong to PACK.
@@ -1157,7 +1157,7 @@ struct AdminHome: View {
 
     private var patchesContent: some View {
         VStack(spacing: 14) {
-            sectionHeader("ADMINISTRAR PATCHES", subtitle: "Selecciona PACK, PJ o ARM para publicar archivos .3105")
+            sectionHeader("ADMINISTRAR PATCHES", subtitle: "Selecciona PACK, PJ, ARM o NORMAL para publicar archivos .3105")
             HStack(spacing: 8) {
                 ForEach(patchTabs, id: \.self) { section in
                     Button {
